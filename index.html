@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Заметка в файл</title>
+<style>
+:root{color-scheme:light dark}
+body{font:17px/1.45 -apple-system,sans-serif;max-width:520px;margin:auto;padding:20px}
+h1{font-size:24px}
+li{margin-bottom:6px}
+.btn{display:block;box-sizing:border-box;width:100%;padding:14px;margin:8px 0;border:0;border-radius:12px;background:#0a7aff;color:#fff;font:600 17px -apple-system,sans-serif;text-align:center;text-decoration:none}
+.alt{background:#8883;color:inherit}
+.card{border:1px solid #8886;border-radius:14px;padding:14px;margin-top:14px;overflow-wrap:anywhere}
+small{opacity:.7}
+#pick{display:none}
+</style>
+</head>
+<body>
+<h1>Заметка в один файл</h1>
+<ol>
+<li>В «Заметках»: «Поделиться» → «Экспортировать как Markdown» → сохранить в «Файлы».</li>
+<li>В «Файлах» удерживайте папку → «Сжать».</li>
+<li>Нажмите кнопку ниже и выберите ZIP.</li>
+</ol>
+<label class="btn" for="pick">Выбрать ZIP</label>
+<input type="file" id="pick" multiple>
+<small>Заметки обрабатываются на вашем телефоне и никуда не отправляются.</small>
+<div id="out"></div>
+
+<script>
+const AUDIO={m4a:'audio/mp4',mp3:'audio/mpeg',wav:'audio/wav',ogg:'audio/ogg'};
+const IMAGE={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp'};
+const out=document.getElementById('out');
+const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ext=p=>p.split('.').pop().toLowerCase();
+
+async function unzip(file){
+  const buf=await file.arrayBuffer(), v=new DataView(buf);
+  let e=buf.byteLength-22;
+  while(e>=0 && v.getUint32(e,true)!==0x06054b50) e--;
+  if(e<0) throw new Error('Это не ZIP-файл');
+  const count=v.getUint16(e+10,true); let p=v.getUint32(e+16,true);
+  const files=new Map();
+  for(let i=0;i<count;i++){
+    const method=v.getUint16(p+10,true), size=v.getUint32(p+20,true);
+    const n=v.getUint16(p+28,true), x=v.getUint16(p+30,true), c=v.getUint16(p+32,true);
+    const local=v.getUint32(p+42,true);
+    const name=new TextDecoder().decode(new Uint8Array(buf,p+46,n)).normalize('NFC');
+    p+=46+n+x+c;
+    if(name.endsWith('/')||name.startsWith('__MACOSX')||name.split('/').pop().startsWith('._')) continue;
+    const start=local+30+v.getUint16(local+26,true)+v.getUint16(local+28,true);
+    let blob=new Blob([new Uint8Array(buf,start,size)]);
+    if(method===8) blob=await new Response(blob.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+    else if(method!==0) throw new Error('Неподдерживаемый тип сжатия');
+    files.set(name,blob);
+  }
+  return files;
+}
+
+const dataUrl=(blob,mime)=>new Promise((ok,fail)=>{
+  const r=new FileReader();
+  r.onload=()=>ok(r.result); r.onerror=()=>fail(r.error);
+  r.readAsDataURL(new Blob([blob],{type:mime}));
+});
+
+function resolve(files,noteName,target){
+  let t=target.replace(/^<|>$/g,'');
+  try{t=decodeURIComponent(t)}catch(e){}
+  const parts=noteName.split('/').slice(0,-1);
+  for(const s of t.normalize('NFC').split('/')){
+    if(s==='..') parts.pop(); else if(s && s!=='.') parts.push(s);
+  }
+  const full=parts.join('/');
+  if(files.has(full)) return full;
+  const base=full.split('/').pop();
+  const same=[...files.keys()].filter(k=>k.split('/').pop()===base);
+  return same.length===1?same[0]:null;
+}
+
+async function media(files,noteName,key){
+  const e=ext(key), mime=AUDIO[e]||IMAGE[e];
+  const src=await dataUrl(files.get(key),mime);
+  return AUDIO[e]?`<audio controls preload="metadata" src="${src}"></audio>`:`<img src="${src}" alt="">`;
+}
+
+const text=s=>esc(s).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/~~(.+?)~~/g,'<s>$1</s>');
+
+async function line(files,noteName,s,used,missing){
+  const re=/!?\[([^\]]*)\]\((<[^>]+>|(?:[^()]|\([^()]*\))+)\)/g;
+  let html='', pos=0, m;
+  while((m=re.exec(s))){
+    html+=text(s.slice(pos,m.index)); pos=re.lastIndex;
+    const [,label,target]=m;
+    if(/^(https?:|mailto:|tel:)/.test(target)){html+=`<a href="${esc(target)}">${esc(label||target)}</a>`;continue}
+    const key=resolve(files,noteName,target);
+    if(key && (AUDIO[ext(key)]||IMAGE[ext(key)])){used.add(key); html+=await media(files,noteName,key)}
+    else{missing.push(label||target); html+=`<i>[вложение: ${esc(label||target)}]</i>`}
+  }
+  return html+text(s.slice(pos));
+}
+
+async function convert(files,noteName,single){
+  const used=new Set(), missing=[], rows=[];
+  const src=(await files.get(noteName).text()).replace(/^﻿/,'');
+  for(const s of src.split(/\r?\n/)){
+    let m;
+    if((m=s.match(/^(#{1,6})\s+(.*)/))) rows.push(`<h${m[1].length}>${await line(files,noteName,m[2],used,missing)}</h${m[1].length}>`);
+    else if((m=s.match(/^\s*[-*]\s+\\?\[([ xX])\\?\]\s*(.*)/))) rows.push(`<div>${m[1]===' '?'☐':'☑'} ${await line(files,noteName,m[2],used,missing)}</div>`);
+    else rows.push(`<div>${await line(files,noteName,s,used,missing)||'<br>'}</div>`);
+  }
+  const lost=single?[...files.keys()].filter(k=>AUDIO[ext(k)]&&!used.has(k)):[];
+  if(lost.length){
+    rows.push('<h3>Записи без места в тексте</h3>');
+    for(const k of lost) rows.push(await media(files,noteName,k));
+  }
+  const title=noteName.split('/').pop().replace(/\.(md|markdown)$/i,'');
+  const page='<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'+
+    `<title>${esc(title)}</title><style>body{font:17px/1.5 sans-serif;max-width:640px;margin:auto;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere}`+
+    'audio,img{display:block;max-width:100%;margin:8px 0}audio{width:100%}</style></head><body>'+rows.join('')+'</body></html>';
+  const audio=[...used].filter(k=>AUDIO[ext(k)]).length+lost.length;
+  return {file:new File([page],title+'.html',{type:'text/html'}),audio,missing,lost:lost.length};
+}
+
+function card(r){
+  const d=document.createElement('div'); d.className='card';
+  d.innerHTML=`<b>${esc(r.file.name)}</b><br><small>Аудио: ${r.audio}, размер: ${(r.file.size/1048576).toFixed(1)} МБ</small>`+
+    (r.missing.length?`<br><small>⚠️ Не вложено: ${esc(r.missing.join(', '))}</small>`:'')+
+    (r.lost?`<br><small>⚠️ ${r.lost} записей добавлены в конец заметки</small>`:'');
+  if(navigator.canShare && navigator.canShare({files:[r.file]})){
+    const b=document.createElement('button'); b.className='btn'; b.textContent='Поделиться';
+    b.onclick=()=>navigator.share({files:[r.file]}).catch(e=>{if(e.name!=='AbortError') alert('Не получилось. Нажмите «Скачать».')});
+    d.append(b);
+  }
+  const a=document.createElement('a'); a.className='btn alt'; a.textContent='Скачать';
+  a.href=URL.createObjectURL(r.file); a.download=r.file.name; d.append(a);
+  out.append(d);
+}
+
+document.getElementById('pick').onchange=async ev=>{
+  const picked=[...ev.target.files]; ev.target.value='';
+  out.textContent='Обрабатываю…';
+  try{
+    let files=new Map();
+    if(picked.length===1 && /\.zip$/i.test(picked[0].name)) files=await unzip(picked[0]);
+    else for(const f of picked) files.set(f.name.normalize('NFC'),f);
+    const notes=[...files.keys()].filter(k=>/\.(md|markdown)$/i.test(k));
+    if(!notes.length) throw new Error('Внутри нет заметки (.md)');
+    const results=[];
+    for(const n of notes) results.push(await convert(files,n,notes.length===1));
+    out.textContent=''; results.forEach(card);
+  }catch(e){out.textContent='Ошибка: '+e.message}
+};
+</script>
+</body>
+</html>
